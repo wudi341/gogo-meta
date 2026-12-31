@@ -498,10 +498,6 @@ func TestProjectCommandsWriteToThePrimaryConfigByDefault(t *testing.T) {
 		t.Run(command[0], func(t *testing.T) {
 			for _, repo := range projectTargetRepos {
 				t.Run(repo.primary, func(t *testing.T) {
-					written := repo.primary
-					if repo.primary == ".gogo.yml" {
-						written = ".gogo.yaml" // issue #120
-					}
 					repo.dir = t.TempDir()
 					repo.write(t, repo.primary, `{"projects": {}}`)
 					repo.write(t, repo.local, `{"projects": {"personal": "git@example.com:me/personal.git"}}`)
@@ -512,8 +508,19 @@ func TestProjectCommandsWriteToThePrimaryConfigByDefault(t *testing.T) {
 					out, err := runProjectCommand(t, command...)
 					require.NoError(t, err)
 
-					assert.Equal(t, map[string]string{"svc": projectURL}, repo.projects(t, written))
+					assert.Equal(t, map[string]string{"svc": projectURL}, repo.projects(t, repo.primary))
 					assert.Equal(t, local, repo.read(t, repo.local))
+					for _, other := range projectTargetRepos {
+						if other.primary != repo.primary {
+							assert.NoFileExists(t, filepath.Join(repo.dir, other.primary))
+						}
+					}
+					merged, err := readConfig()
+					require.NoError(t, err)
+					assert.Equal(t, map[string]string{
+						"svc":      projectURL,
+						"personal": "git@example.com:me/personal.git",
+					}, merged.Config.Projects)
 					assert.Contains(t, repo.read(t, ".gitignore"), "svc\n")
 					assert.NotContains(t, out, "Added svc to .gogo")
 				})

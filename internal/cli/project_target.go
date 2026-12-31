@@ -77,10 +77,9 @@ func resolveProjectTarget(cmd *cobra.Command, metaDir string) (projectTarget, er
 			return projectTarget{}, err
 		}
 	default:
-		// A .gogo.yml primary is rewritten as .gogo.yaml, see issue #120.
 		target.kind = targetPrimary
-		target.name = config.FilenameForFormat(config.DetectFormat(primaryPath))
-		target.path = filepath.Join(metaDir, target.name)
+		target.name = filepath.Base(primaryPath)
+		target.path = primaryPath
 	}
 
 	if _, err := target.read(); err != nil {
