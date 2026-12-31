@@ -528,3 +528,86 @@ func TestProjectCommandsWriteToThePrimaryConfigByDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectRegisterRechecksPrimary(t *testing.T) {
+	const original = "projects:\n  shared: file:///shared.git\n"
+	const other = "projects:\n  other: file:///other.git\n"
+	for _, tt := range []struct {
+		name   string
+		remove bool
+		next   string
+	}{
+		{"higher priority", false, ".gogo.yaml"},
+		{"removed", true, ""},
+		{"parent fallback", true, "../.gogo.yml"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := projectTargetRepo{dir: filepath.Join(t.TempDir(), "meta"), primary: ".gogo.yml"}
+			require.NoError(t, os.Mkdir(repo.dir, 0o755))
+			repo.write(t, repo.primary, original)
+			target, err := resolveProjectTarget(newProjectCreateCmd(), repo.dir)
+			require.NoError(t, err)
+
+			if tt.remove {
+				require.NoError(t, os.Remove(target.path))
+			}
+			if tt.next != "" {
+				repo.write(t, tt.next, other)
+			}
+			err = target.register("svc", projectURL)
+			assert.ErrorContains(t, err, "primary config")
+			if tt.remove {
+				assert.NoFileExists(t, target.path)
+			} else {
+				assert.Equal(t, original, repo.read(t, repo.primary))
+			}
+			if tt.next != "" {
+				assert.Equal(t, other, repo.read(t, tt.next))
+			}
+		})
+	}
+}
+
+func TestProjectRegisterRereadsOnlyThePrimary(t *testing.T) {
+	repo := projectTargetRepo{dir: t.TempDir(), primary: ".gogo.yml", local: ".gogo.local.yml"}
+	repo.write(t, repo.primary, "projects: {}\n")
+	repo.write(t, repo.local, "projects:\n  personal: file:///personal.git\n")
+	target, err := resolveProjectTarget(newProjectCreateCmd(), repo.dir)
+	require.NoError(t, err)
+
+	repo.write(t, repo.primary, "---\nprojects:\n  edited: file:///edited.git\n")
+	require.NoError(t, target.register("svc", projectURL))
+	assert.Equal(t, map[string]string{"edited": "file:///edited.git", "svc": projectURL}, repo.projects(t, repo.primary))
+
+	multi := repo.read(t, repo.primary) + "---\nprojects:\n  other: file:///other.git\n"
+	repo.write(t, repo.primary, multi)
+	assert.ErrorContains(t, target.register("next", projectURL), "document")
+	assert.Equal(t, multi, repo.read(t, repo.primary))
+}
+
+func TestProjectCommandsRefuseMultiDocumentTargets(t *testing.T) {
+	const multi = "projects: {}\n---\nprojects:\n  other: file:///other.git\n"
+	for _, tt := range []struct {
+		file string
+		args []string
+	}{
+		{".gogo.yml", []string{"create", "svc", projectURL}},
+		{".gogo.yaml", []string{"import", "svc", projectURL, "--no-clone"}},
+		{".gogo.local.yml", []string{"create", "svc", projectURL, "--local"}},
+		{"extra.yaml", []string{"import", "svc", projectURL, "--no-clone", "-f", "extra.yaml"}},
+	} {
+		t.Run(tt.file, func(t *testing.T) {
+			repo := projectTargetRepo{dir: t.TempDir(), primary: ".gogo.yml"}
+			initTestChdir(t, repo.dir)
+			t.Cleanup(func() { config.SetOverlayFiles(nil) })
+			repo.write(t, repo.primary, "projects: {}\n")
+			repo.write(t, tt.file, multi)
+			before := repo.entries(t)
+
+			_, err := runProjectCommand(t, tt.args...)
+			assert.ErrorContains(t, err, "document")
+			assert.Equal(t, before, repo.entries(t))
+			assert.Equal(t, multi, repo.read(t, tt.file))
+		})
+	}
+}

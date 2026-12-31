@@ -190,31 +190,30 @@ func (t projectTarget) isLocal() bool {
 // read returns the content of the target file alone, without anything that is
 // merged into it or that it is merged into.
 func (t projectTarget) read() (config.MetaConfig, error) {
+	path := t.path
 	switch t.kind {
 	case targetPrimary:
-		result, err := config.ReadMetaConfig(t.metaDir, []string{})
+		primary, err := config.FindMetaFileUp(t.metaDir)
 		if err != nil {
 			return config.MetaConfig{}, err
 		}
-		return result.Config, nil
+		if primary == "" {
+			return config.MetaConfig{}, fmt.Errorf("primary config %s no longer exists", t.primaryPath)
+		}
+		if primary != t.primaryPath || !isSameFile(primary, t.path) {
+			return config.MetaConfig{}, fmt.Errorf("primary config changed: expected %s, found %s", t.path, primary)
+		}
+		path = primary
 	case targetLocal:
-		cfg, err := config.ReadLocalOverlay(t.primaryPath)
-		if err != nil {
-			return config.MetaConfig{}, err
-		}
-		if cfg != nil {
-			return *cfg, nil
-		}
-	default:
-		if config.FileExists(t.path) {
-			cfg, err := config.ReadOverlayConfig(t.path)
-			if err != nil {
-				return config.MetaConfig{}, err
-			}
-			return *cfg, nil
+		path = filepath.Join(t.metaDir, config.LocalFilenameForPrimary(filepath.Base(t.primaryPath)))
+		if !isSameFile(path, t.path) {
+			return config.MetaConfig{}, fmt.Errorf("local config %s no longer matches %s", t.path, path)
 		}
 	}
-	return config.CreateDefaultConfig(), nil
+	if t.kind != targetPrimary && !config.FileExists(path) {
+		return config.CreateDefaultConfig(), nil
+	}
+	return config.ReadConfigForUpdate(path, t.kind == targetLocal)
 }
 
 // register adds the project to the target file. It reads the file again,
