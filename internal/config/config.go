@@ -1,11 +1,9 @@
 package config
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -288,32 +286,15 @@ var LocalOverlayNames = []string{".gogo.local", ".gogo.local.yaml", ".gogo.local
 // then decodes it. The decoders stay permissive: anything they would silently
 // drop, such as an unknown key, has already been rejected by the schema.
 func parseContent(content []byte, format ConfigFormat) (*MetaConfig, error) {
-	return decodeContent(content, format, false)
-}
-
-func decodeContent(content []byte, format ConfigFormat, forUpdate bool) (*MetaConfig, error) {
 	if err := validateConfigDocument(content, format); err != nil {
 		return nil, err
 	}
 
 	var config MetaConfig
 	var err error
-	switch {
-	case format == FormatYAML && forUpdate:
-		decoder := yaml.NewDecoder(bytes.NewReader(content))
-		err = decoder.Decode(&config)
-		if errors.Is(err, io.EOF) {
-			err = nil // An empty file is a valid config.
-		} else if err == nil {
-			// A rewrite serializes only one document. Never drop a second
-			// document or a malformed tail that a normal read would ignore.
-			if err := decoder.Decode(&yaml.Node{}); !errors.Is(err, io.EOF) {
-				return nil, errors.New("refusing to rewrite YAML with content after the first document")
-			}
-		}
-	case format == FormatYAML:
+	if format == FormatYAML {
 		err = yaml.Unmarshal(content, &config)
-	default:
+	} else {
 		err = json.Unmarshal(content, &config)
 	}
 	if err != nil {
@@ -596,46 +577,6 @@ func ReadLocalOverlay(metaPath string) (*MetaConfig, error) {
 	return ReadOverlayConfig(localPath)
 }
 
-// ReadConfigForUpdate reads just the file to be rewritten, without merging
-// overlays. Automatically selected local overlays need the same owner check
-// as ReadLocalOverlay. FindMetaFileUp already checked the primary.
-func ReadConfigForUpdate(path string, checkOwner bool) (MetaConfig, error) {
-	if checkOwner {
-		if err := requireOwnedConfig(path); err != nil {
-			return MetaConfig{}, err
-		}
-	}
-	cfg, err := readConfigFile(path, true)
-	if err != nil {
-		return MetaConfig{}, err
-	}
-	return *cfg, nil
-}
-
-func readConfigFile(metaPath string, forUpdate bool) (*MetaConfig, error) {
-	content, err := os.ReadFile(metaPath)
-	if err != nil {
-		return nil, &ConfigError{
-			Message: fmt.Sprintf("Failed to read config file: %v", err),
-			Path:    metaPath,
-		}
-	}
-
-	config, err := decodeContent(content, DetectFormat(metaPath), forUpdate)
-	if err != nil {
-		return nil, parseError(metaPath, "Invalid config file", err)
-	}
-
-	if err := Validate(*config); err != nil {
-		return nil, &ConfigError{
-			Message: fmt.Sprintf("Invalid config file structure: %v", err),
-			Path:    metaPath,
-		}
-	}
-
-	return config, nil
-}
-
 // ReadMetaConfig reads the .gogo config file and applies overlay files.
 func ReadMetaConfig(cwd string, extraOverlayFiles []string) (*MetaConfigResult, error) {
 	metaPath, err := FindMetaFileUp(cwd)
@@ -648,10 +589,27 @@ func ReadMetaConfig(cwd string, extraOverlayFiles []string) (*MetaConfigResult, 
 		}
 	}
 
+	format := DetectFormat(metaPath)
 	metaDir := filepath.Dir(metaPath)
-	config, err := readConfigFile(metaPath, false)
+
+	content, err := os.ReadFile(metaPath)
 	if err != nil {
-		return nil, err
+		return nil, &ConfigError{
+			Message: fmt.Sprintf("Failed to read config file: %v", err),
+			Path:    metaPath,
+		}
+	}
+
+	config, err := parseContent(content, format)
+	if err != nil {
+		return nil, parseError(metaPath, "Invalid config file", err)
+	}
+
+	if err := Validate(*config); err != nil {
+		return nil, &ConfigError{
+			Message: fmt.Sprintf("Invalid config file structure: %v", err),
+			Path:    metaPath,
+		}
 	}
 
 	var appliedOverlays []AppliedOverlay
@@ -701,7 +659,7 @@ func ReadMetaConfig(cwd string, extraOverlayFiles []string) (*MetaConfigResult, 
 
 	return &MetaConfigResult{
 		Config:          *config,
-		Format:          DetectFormat(metaPath),
+		Format:          format,
 		MetaDir:         metaDir,
 		AppliedOverlays: appliedOverlays,
 		LocalProjects:   localProjects,

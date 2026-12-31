@@ -585,29 +585,53 @@ func TestProjectRegisterRereadsOnlyThePrimary(t *testing.T) {
 	assert.Equal(t, multi, repo.read(t, repo.primary))
 }
 
-func TestProjectCommandsRefuseMultiDocumentTargets(t *testing.T) {
+func TestProjectCommandsRefuseMultiDocumentYMLByDefault(t *testing.T) {
 	const multi = "projects: {}\n---\nprojects:\n  other: file:///other.git\n"
-	for _, tt := range []struct {
-		file string
-		args []string
-	}{
-		{".gogo.yml", []string{"create", "svc", projectURL}},
-		{".gogo.yaml", []string{"import", "svc", projectURL, "--no-clone"}},
-		{".gogo.local.yml", []string{"create", "svc", projectURL, "--local"}},
-		{"extra.yaml", []string{"import", "svc", projectURL, "--no-clone", "-f", "extra.yaml"}},
+	for _, args := range [][]string{
+		{"create", "svc", projectURL},
+		{"import", "svc", projectURL, "--no-clone"},
 	} {
-		t.Run(tt.file, func(t *testing.T) {
+		t.Run(args[0], func(t *testing.T) {
 			repo := projectTargetRepo{dir: t.TempDir(), primary: ".gogo.yml"}
 			initTestChdir(t, repo.dir)
-			t.Cleanup(func() { config.SetOverlayFiles(nil) })
-			repo.write(t, repo.primary, "projects: {}\n")
-			repo.write(t, tt.file, multi)
+			repo.write(t, repo.primary, multi)
 			before := repo.entries(t)
 
-			_, err := runProjectCommand(t, tt.args...)
+			_, err := runProjectCommand(t, args...)
 			assert.ErrorContains(t, err, "document")
 			assert.Equal(t, before, repo.entries(t))
-			assert.Equal(t, multi, repo.read(t, tt.file))
+			assert.Equal(t, multi, repo.read(t, repo.primary))
+		})
+	}
+}
+
+func TestProjectOtherTargetsKeepTheirExistingYAMLReader(t *testing.T) {
+	const multi = "projects: {}\n---\nprojects:\n  other: file:///other.git\n"
+	for _, tt := range []struct {
+		primary string
+		file    string
+	}{
+		{".gogo.yaml", ""},
+		{".gogo.yml", ".gogo.yml"},
+		{".gogo.yml", ".gogo.local.yml"},
+		{".gogo.yml", "extra.yaml"},
+	} {
+		t.Run(tt.primary+"/"+tt.file, func(t *testing.T) {
+			repo := projectTargetRepo{dir: t.TempDir(), primary: tt.primary}
+			repo.write(t, repo.primary, multi)
+			cmd := newProjectCreateCmd()
+			t.Cleanup(func() { config.SetOverlayFiles(nil) })
+			if tt.file != "" {
+				repo.write(t, tt.file, multi)
+				if tt.file == ".gogo.local.yml" {
+					require.NoError(t, cmd.Flags().Set("local", "true"))
+				} else {
+					config.SetOverlayFiles([]string{tt.file})
+				}
+			}
+			// Check preflight without rewriting a multi-document file.
+			_, err := resolveProjectTarget(cmd, repo.dir)
+			require.NoError(t, err)
 		})
 	}
 }

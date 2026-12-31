@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"github.com/daFish/gogo-meta/internal/giturl"
 	"github.com/daFish/gogo-meta/internal/output"
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
 )
 
 const projectTargetHelp = `The project is registered in the primary config. Use --local to register it in
@@ -43,6 +46,7 @@ type projectTarget struct {
 	primaryPath string
 	path        string
 	name        string
+	defaultYML  bool
 }
 
 // resolveProjectTarget picks the config file to write from --local and -f, and
@@ -80,6 +84,7 @@ func resolveProjectTarget(cmd *cobra.Command, metaDir string) (projectTarget, er
 		target.kind = targetPrimary
 		target.name = filepath.Base(primaryPath)
 		target.path = primaryPath
+		target.defaultYML = target.name == ".gogo.yml"
 	}
 
 	if _, err := target.read(); err != nil {
@@ -190,30 +195,72 @@ func (t projectTarget) isLocal() bool {
 // read returns the content of the target file alone, without anything that is
 // merged into it or that it is merged into.
 func (t projectTarget) read() (config.MetaConfig, error) {
-	path := t.path
 	switch t.kind {
 	case targetPrimary:
-		primary, err := config.FindMetaFileUp(t.metaDir)
+		if t.defaultYML {
+			return t.readYMLPrimary()
+		}
+		result, err := config.ReadMetaConfig(t.metaDir, []string{})
 		if err != nil {
 			return config.MetaConfig{}, err
 		}
-		if primary == "" {
-			return config.MetaConfig{}, fmt.Errorf("primary config %s no longer exists", t.primaryPath)
-		}
-		if primary != t.primaryPath || !isSameFile(primary, t.path) {
-			return config.MetaConfig{}, fmt.Errorf("primary config changed: expected %s, found %s", t.path, primary)
-		}
-		path = primary
+		return result.Config, nil
 	case targetLocal:
-		path = filepath.Join(t.metaDir, config.LocalFilenameForPrimary(filepath.Base(t.primaryPath)))
-		if !isSameFile(path, t.path) {
-			return config.MetaConfig{}, fmt.Errorf("local config %s no longer matches %s", t.path, path)
+		cfg, err := config.ReadLocalOverlay(t.primaryPath)
+		if err != nil {
+			return config.MetaConfig{}, err
+		}
+		if cfg != nil {
+			return *cfg, nil
+		}
+	default:
+		if config.FileExists(t.path) {
+			cfg, err := config.ReadOverlayConfig(t.path)
+			if err != nil {
+				return config.MetaConfig{}, err
+			}
+			return *cfg, nil
 		}
 	}
-	if t.kind != targetPrimary && !config.FileExists(path) {
-		return config.CreateDefaultConfig(), nil
+	return config.CreateDefaultConfig(), nil
+}
+
+// readYMLPrimary guards the default in-place rewrite of .gogo.yml. Recheck
+// discovery after a clone, then validate and decode the same snapshot.
+func (t projectTarget) readYMLPrimary() (config.MetaConfig, error) {
+	path, err := config.FindMetaFileUp(t.metaDir)
+	if err != nil {
+		return config.MetaConfig{}, err
 	}
-	return config.ReadConfigForUpdate(path, t.kind == targetLocal)
+	if path == "" {
+		return config.MetaConfig{}, fmt.Errorf("primary config %s no longer exists", t.path)
+	}
+	if path != t.path {
+		return config.MetaConfig{}, fmt.Errorf("primary config changed: expected %s, found %s", t.path, path)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return config.MetaConfig{}, &config.ConfigError{Path: path, Message: fmt.Sprintf("Failed to read config file: %v", err)}
+	}
+	cfg, err := config.ParseConfigContent(content, config.FormatYAML)
+	if err != nil {
+		return config.MetaConfig{}, &config.ConfigError{Path: path, Message: fmt.Sprintf("Invalid config file: %v", err), Err: err}
+	}
+	if err := config.Validate(*cfg); err != nil {
+		return config.MetaConfig{}, &config.ConfigError{Path: path, Message: fmt.Sprintf("Invalid config file structure: %v", err)}
+	}
+
+	// The normal reader accepts empty files and ignores later documents.
+	// Rewriting only the first one would discard the rest.
+	decoder := yaml.NewDecoder(bytes.NewReader(content))
+	if err := decoder.Decode(&yaml.Node{}); err != nil && !errors.Is(err, io.EOF) {
+		return config.MetaConfig{}, err
+	}
+	if err := decoder.Decode(&yaml.Node{}); !errors.Is(err, io.EOF) {
+		return config.MetaConfig{}, fmt.Errorf("%s: refusing to rewrite YAML with content after the first document", path)
+	}
+	return *cfg, nil
 }
 
 // register adds the project to the target file. It reads the file again,
